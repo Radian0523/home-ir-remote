@@ -1,16 +1,20 @@
 // Durable Object "home"（design.md §5.1、§5.2、ADR-018）。
 // ESP32 の device WebSocket を最大1本、Hibernation API で保持する。
 // device WebSocket の受け入れと置換、即時操作（エアコン・照明）、一発予約（最大2件、ADR-024）と Alarm を持つ。
+// 命令には id を付けて ESP32 の応答を待つ（ADR-025）。ESP32 の状態報告を記録し、再起動と OTA を指示する（ADR-027）。
 
 import { DurableObject } from "cloudflare:workers";
 import { encode, type Setting } from "./encoder";
 import { encodeLight, type LightButton } from "./light";
+import { parseFields } from "./fields";
 import { log } from "./log";
 
 export interface Env {
   HOME: DurableObjectNamespace<Home>;
   DEVICE_TOKEN: string;
   APP_TOKEN: string;
+  /** ファームと manifest を置く静的アセット（ADR-027）。公開せず、Worker 経由でだけ読む */
+  ASSETS: Fetcher;
 }
 
 const DEVICE_TAG = "device";
@@ -21,9 +25,39 @@ const LEGACY_SCHEDULE_KEY = "schedule";
 /** 同時に持てる予約の数 */
 export const MAX_SCHEDULES = 2;
 
+/** ESP32 の応答を待つ時間（ADR-025）。赤外線の送信は1秒かからない */
+export const ACK_TIMEOUT_MS = 3000;
+
 /** device socket に付ける情報。複数残っているとき最新の接続を選ぶために使う */
 interface DeviceAttachment {
   connectedAt: number; // ms
+  /** hello を送ってきた接続だけ true。応答を返すファームである（ADR-025） */
+  acks?: boolean;
+}
+
+/** デプロイ済みファームの情報（ADR-027）。fw は ESP32 が hello で名乗る値と同じ形式 */
+interface FirmwareManifest {
+  fw: string;
+  sha256: string;
+  size: number;
+}
+
+/** 命令を送った結果。ok: ESP32 が赤外線を出した / rejected: ESP32 が形式不正と答えた / timeout: 応答なし / offline: 送れる接続なし */
+export type Delivery = "ok" | "rejected" | "timeout" | "offline";
+
+export type DeliveryResult = { ok: true } | { ok: false; error: "device_offline" | "device_timeout" | "device_rejected" };
+
+function toResult(d: Delivery): DeliveryResult {
+  switch (d) {
+    case "ok":
+      return { ok: true };
+    case "rejected":
+      return { ok: false, error: "device_rejected" };
+    case "timeout":
+      return { ok: false, error: "device_timeout" };
+    case "offline":
+      return { ok: false, error: "device_offline" };
+  }
 }
 
 /** 永続化する業務データ。予約1件分（§5.2）。最大 MAX_SCHEDULES 件を executeAt の早い順で持つ */
@@ -42,6 +76,9 @@ export interface ScheduleView {
 }
 
 export class Home extends DurableObject<Env> {
+  /** 応答待ちの命令（id → 結果を受け取る関数）。待っている間は要求が進行中なので、メモリだけに置く */
+  private pending = new Map<string, (r: "ok" | "rejected") => void>();
+
   /**
    * Worker から転送された、認証済みの WebSocket upgrade リクエストを受け入れる。
    * 新しい接続が来たら古い接続を閉じ、新しい接続だけを正とする。
@@ -70,8 +107,64 @@ export class Home extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** ESP32 からアプリ用メッセージは来ない（ADR-010）。業務処理を置かない */
-  override async webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer): Promise<void> {}
+  /**
+   * ESP32 から届くのは4種類だけ（ADR-025、ADR-027）。それ以外は捨てる。
+   *   `ok <id>` / `ng <id>`: 命令の結果
+   *   `hello key=value ...`: 接続直後の状態報告。ここで更新が要るかも判断する
+   *   `diag key=value ...`: 診断記録1件
+   */
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string" || message.length > 256) return;
+    const ack = /^(ok|ng) ([0-9A-F]{4})$/.exec(message);
+    if (ack) {
+      this.pending.get(ack[2]!)?.(ack[1] === "ok" ? "ok" : "rejected");
+      return;
+    }
+    if (message.startsWith("hello ")) {
+      const fields = parseFields(message.slice(6));
+      const att = (ws.deserializeAttachment() as DeviceAttachment | null) ?? { connectedAt: Date.now() };
+      ws.serializeAttachment({ ...att, acks: true } satisfies DeviceAttachment);
+      log("device_hello", fields);
+      await this.offerUpdate(ws, fields);
+      return;
+    }
+    if (message.startsWith("diag ")) {
+      log("device_diag", parseFields(message.slice(5)));
+    }
+  }
+
+  /** デプロイ済みのファーム情報。置かれていなければ null（更新しない） */
+  private async manifest(): Promise<FirmwareManifest | null> {
+    try {
+      const res = await this.env.ASSETS.fetch("https://assets.invalid/manifest.json");
+      if (!res.ok) return null;
+      const m = (await res.json()) as Partial<FirmwareManifest>;
+      if (typeof m.fw !== "string" || typeof m.sha256 !== "string" || typeof m.size !== "number") return null;
+      if (!/^[0-9a-f]{16}$/.test(m.fw) || !/^[0-9a-f]{64}$/.test(m.sha256) || !Number.isInteger(m.size) || m.size <= 0) return null;
+      return { fw: m.fw, sha256: m.sha256, size: m.size };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * ESP32 のファームがデプロイ済みのものと違えば更新を指示する（ADR-027）。
+   * ESP32 が「これは起動に失敗して戻した」と報告したファーム（bad）は送らない。
+   */
+  private async offerUpdate(ws: WebSocket, hello: Record<string, string>): Promise<void> {
+    const m = await this.manifest();
+    if (!m || !hello.fw || hello.fw === m.fw) return;
+    if (hello.bad === m.fw) {
+      log("device_update_skipped", { fw: m.fw });
+      return;
+    }
+    try {
+      ws.send(`update ${m.sha256} ${m.size}`);
+      log("device_update_sent", { from: hello.fw, to: m.fw });
+    } catch {
+      // 閉じかけていた。次の接続の hello でもう一度判断する
+    }
+  }
 
   override async webSocketClose(ws: WebSocket, code: number, _reason: string, wasClean: boolean): Promise<void> {
     log("device_disconnected", { code, wasClean });
@@ -102,21 +195,64 @@ export class Home extends DurableObject<Env> {
   }
 
   /**
-   * 36文字または8文字を device socket へ1回だけ送る（§5.5）。
-   * 最新の接続から順に試し、最初に send() できた1本で終える（同じ命令を2本へ送らない）。
-   * 送れる接続が無い → false（503 相当）。送信できたら true（202 相当）。
-   * 設計どおり、ESP32 の処理完了やエアコンの受理は確認しない。
+   * 36文字または8文字を device socket へ1回だけ送り、ESP32 の応答を待つ（§5.5、ADR-025）。
+   * 最新の接続から順に試し、最初に send() できた1本で終える（同じ命令を2本へ送らない。再送もしない）。
+   * 応答が ACK_TIMEOUT_MS 以内に来なければ、その接続は死んでいるとみなして閉じる。
+   * hello を送ってこなかった接続（応答を返さない旧ファーム）へは従来の形式で送り、送れたら ok とする。
+   * エアコンが受理したかは確認しない（ADR-012）。
    */
-  private sendToDevice(payload: string): boolean {
+  private async deliver(payload: string): Promise<Delivery> {
+    for (const ws of this.deviceSockets()) {
+      const acks = (ws.deserializeAttachment() as DeviceAttachment | null)?.acks === true;
+      if (!acks) {
+        try {
+          ws.send(payload);
+          return "ok";
+        } catch {
+          continue; // 閉じかけていた。次に新しい接続を試す
+        }
+      }
+      let id: string;
+      do {
+        id = Math.floor(Math.random() * 0x10000).toString(16).toUpperCase().padStart(4, "0");
+      } while (this.pending.has(id));
+      try {
+        ws.send(`${id}:${payload}`);
+      } catch {
+        continue;
+      }
+      const result = await new Promise<"ok" | "rejected" | "timeout">((resolve) => {
+        const timer = setTimeout(() => resolve("timeout"), ACK_TIMEOUT_MS);
+        this.pending.set(id, (r) => {
+          clearTimeout(timer);
+          resolve(r);
+        });
+      });
+      this.pending.delete(id);
+      if (result === "timeout") {
+        try {
+          ws.close(1011, "ack timeout");
+        } catch {
+          // すでに閉じている場合は無視
+        }
+      }
+      return result;
+    }
+    return "offline";
+  }
+
+  /** POST /device/restart（ADR-027）。応答は待たない（ESP32 はすぐ再起動する） */
+  async restart(): Promise<{ ok: true } | { ok: false; error: "device_offline" }> {
     for (const ws of this.deviceSockets()) {
       try {
-        ws.send(payload);
-        return true;
+        ws.send("restart");
+        log("device_restart_sent");
+        return { ok: true };
       } catch {
         // 閉じかけていた。次に新しい接続を試す
       }
     }
-    return false;
+    return { ok: false, error: "device_offline" };
   }
 
   // ---- 一発予約（§5.2、ADR-024）-----------------------------------------------
@@ -190,7 +326,7 @@ export class Home extends DurableObject<Env> {
    * Alarm handler。順序は §5.2 に固定する。
    *   読む → 時刻が来たものがなければ Alarm を張り直して終了
    *   → 来たものを一覧から削除し、残りに Alarm を合わせて完了を待つ
-   *   → 接続中なら来たものを早い順に1回ずつ send → 失敗は記録して正常終了
+   *   → 来たものを早い順に1回ずつ送って応答を待つ → 失敗は記録して正常終了（再送しない）
    * 削除までに失敗した場合はまだ送っていないので、例外をそのまま投げて Alarm の再試行に任せる。
    * 削除が完了した後は何があっても例外を投げない（再試行で二重送信しないため、ADR-005）。
    */
@@ -207,10 +343,13 @@ export class Home extends DurableObject<Env> {
 
     for (const rec of due) {
       try {
-        if (this.sendToDevice(rec.payload)) {
+        const d = await this.deliver(rec.payload);
+        if (d === "ok") {
           log("schedule_fired_sent", { executeAt: rec.executeAt });
-        } else {
+        } else if (d === "offline") {
           log("schedule_fired_offline", { executeAt: rec.executeAt });
+        } else {
+          log("schedule_fired_failed", { executeAt: rec.executeAt, result: d });
         }
       } catch (e) {
         log("server_error", { where: "alarm", message: e instanceof Error ? e.message : String(e) });
@@ -219,23 +358,16 @@ export class Home extends DurableObject<Env> {
   }
 
   /** POST /command（§5.5）。検証済みの設定を受け取り、encode して送る。RPC で Worker から呼ばれる */
-  async command(setting: Setting): Promise<{ ok: true } | { ok: false; error: "device_offline" }> {
-    const payload = encode(setting);
-    if (this.sendToDevice(payload)) {
-      log("command_sent");
-      return { ok: true };
-    }
-    log("command_offline");
-    return { ok: false, error: "device_offline" };
+  async command(setting: Setting): Promise<DeliveryResult> {
+    const d = await this.deliver(encode(setting));
+    log(d === "ok" ? "command_sent" : d === "offline" ? "command_offline" : "command_failed", d === "ok" || d === "offline" ? {} : { result: d });
+    return toResult(d);
   }
 
   /** POST /light（§5.5、ADR-022）。検証済みのボタンを8文字へ変換して送る */
-  async light(button: LightButton): Promise<{ ok: true } | { ok: false; error: "device_offline" }> {
-    if (this.sendToDevice(encodeLight(button))) {
-      log("light_sent", { button });
-      return { ok: true };
-    }
-    log("light_offline", { button });
-    return { ok: false, error: "device_offline" };
+  async light(button: LightButton): Promise<DeliveryResult> {
+    const d = await this.deliver(encodeLight(button));
+    log(d === "ok" ? "light_sent" : d === "offline" ? "light_offline" : "light_failed", d === "ok" || d === "offline" ? { button } : { button, result: d });
+    return toResult(d);
   }
 }

@@ -17,6 +17,7 @@
 - 一発予約を最大2件まで設定・確認・取消する（ADR-024）
 - 照明（オーデリック NRL-3321 のリモコンで動く天井照明）を全灯・ECO・常夜灯・消灯の4ボタンで即時操作する（ADR-022）
 - ショートカット、Siri、Spotlight、アクションボタン、ウィジェット、コントロールセンターから同じ操作を呼ぶ（ADR-023）
+- ESP32の状態をCloudflareのログで読み、遠隔で再起動・ファーム更新する（ADR-027）
 
 ### 実装しないもの
 
@@ -24,7 +25,7 @@
 - LAN直通経路、ポート開放、VPN
 - 繰り返し予約
 - エアコンが命令を受理したことの検出
-- OTA、遠隔ファーム更新
+- 命令の自動再送（ADR-005）
 - Wi-Fi再設定画面やAPフォールバック
 - 照明の予約、調光、状態表示
 
@@ -79,9 +80,13 @@ BOOT
   → enableCore1WDT() と core 1 の idle hook 登録
   → WiFi.persistent(false)
   → CONNECTING（Wi-Fi → 必要時だけNTP → WebSocket）
-  → ONLINE（36文字を受信したら同期的に赤外線送信）
+  → ONLINE（状態を報告。命令を受信したら同期的に赤外線送信し、結果を返す）
 
-接続失敗 / WebSocket close / heartbeat不応答
+ONLINEで切断し、Wi-Fiは接続中（ADR-026）
+  → WebSocketだけ後始末し、直ちに1回だけ接続を試す
+  → 成功ならONLINE、失敗なら下へ
+
+接続失敗 / 上の1回が失敗 / Wi-Fi切断
   → TEARDOWN
   → Wi-Fi OFF
   → 30秒待機
@@ -92,43 +97,61 @@ ONLINEへ10分戻れない / loop()が5分進まない
   → 再起動（ADR-021）
 ```
 
-ESP32の責務は次の3つだけとする。
+ESP32の責務は次の4つだけとする。
 
 1. Wi-Fiへ接続する
 2. CloudflareとのWebSocket over TLS接続を維持する
-3. 正しい36文字（エアコン）または8文字（照明）を赤外線で送信する
+3. 正しい36文字（エアコン）または8文字（照明）を赤外線で送信し、結果を返す（ADR-025）
+4. 接続のたびに自分の状態を報告し、指示されたら再起動・ファーム更新をする（ADR-027）
 
 ### 4.2 持たない機能
 
 - アプリ独自のNVS永続データ（§4.10の診断記録だけは例外。業務データは置かない）
 - JSONパーサー
-- コマンドID、アプリ用応答、エラーコード
+- エラーコード（応答は`ok` / `ng`の2種類だけ。§4.3）
 - アプリケーションキュー、再送、busyフラグ
 - 独自FreeRTOSタスク、タスク間キュー（loop()停止の見張りにesp_timerを1つだけ使う。ADR-021）
 - タイマー、タイムゾーン、繰り返し規則
-- HTTPサーバー、HTTPクライアント、mDNS
-- OTA
+- HTTPサーバー、mDNS（HTTPクライアントはファーム取得にだけ使う。§4.11）
+- 更新するかどうかの判断、URLの指定、版の比較（Cloudflareが決める。§4.11）
 
 Wi-Fi資格情報、Cloudflare接続先、DEVICE_TOKEN、CA bundleはファームウェア定数とする。`WiFi.mode()`または`WiFi.begin()`を初めて呼ぶ前に`WiFi.persistent(false)`を1回呼び、Wi-Fiドライバによる資格情報のNVS保存を無効にする。
 
 ### 4.3 機器向けメッセージ
 
-CloudflareからESP32へ送るアプリケーションメッセージは、WebSocketのテキストフレームだけとし、長さで2種類を区別する（ADR-010、ADR-022）。
+アプリケーションメッセージはWebSocketのテキストフレームだけとする。
+
+CloudflareからESP32へ（ADR-010、ADR-022、ADR-025、ADR-027）:
 
 ```text
-23CB260100201008325800000000001000E7   エアコン（36文字）
-01A359A6                               照明（8文字）
+0A1F:23CB260100201008325800000000001000E7   エアコン（id 4文字 + ':' + 36文字）
+0A1F:01A359A6                               照明（id 4文字 + ':' + 8文字）
+restart                                     再起動
+update <sha256 64文字> <size>               ファーム更新（§4.11）
 ```
 
 | 規則 | エアコン | 照明 |
 |---|---|---|
-| 長さ | 36文字ちょうど（18バイト） | 8文字ちょうど（32bit） |
-| 文字 | ASCII `0`〜`9`、`A`〜`F`のみ | 同じ |
+| 本体の長さ | 36文字ちょうど（18バイト） | 8文字ちょうど（32bit） |
+| 文字 | ASCII `0`〜`9`、`A`〜`F`のみ（`id`も同じ） | 同じ |
 | 赤外線方式 | `MITSUBISHI_AC`固定 | `NEC` 32bit固定 |
-| アプリ用応答 | なし | なし |
-| 不正入力 | 赤外線送信せず、応答せず捨てる | 同じ |
+| 応答 | 送信後に`ok <id>` | 同じ |
+| 本体が不正 | 赤外線送信せず`ng <id>` | 同じ |
 
 小文字、空白、改行、上記以外の長さ、binary frameは不正入力とする。36文字は固定長`uint8_t state[18]`へ変換し、`IRsend::send(MITSUBISHI_AC, state, 18)`を呼ぶ。8文字は`uint32_t`へ変換し、`IRsend::sendNEC(code, 32)`を呼ぶ。8文字がどのボタンかをESP32は判断しない。
+
+`id`のない36文字・8文字（旧形式）も受け付けて送信するが、応答は返さない。Cloudflareは`hello`を送ってこない接続（応答を返さない旧ファーム）にだけ旧形式を使う。どの形式にも当たらないフレームは黙って捨てる。
+
+ESP32からCloudflareへ:
+
+```text
+ok 0A1F                                                  赤外線を送った
+ng 0A1F                                                  本体が不正で送らなかった
+hello fw=<16桁> reset=<数値> up=<秒> heap=<バイト> rssi=<dBm> [bad=<16桁>]   接続直後に1回
+diag epoch=<UTC秒> up=<秒> ev=<種類> rssi=.. a=.. b=.. c=.. d=.. e=..        未送信の診断記録（§4.10）を1件ずつ
+```
+
+`fw`は動いているファームの識別子で、イメージ末尾に付くSHA-256の先頭16桁である。`bad`は、OTAで入れたが起動に失敗して戻されたファームがある時だけ付ける。秘密情報とpayloadは送らない。
 
 WebSocketプロトコルのpongはライブラリへ任せる。これはアプリケーションメッセージには数えない。
 
@@ -167,7 +190,9 @@ NTPサーバーは次の3つを使う。
 
 arduino-esp32 3.3.11のTLS handshakeは同期処理で、内部呼び出しが既定120秒まで停止しうる。この間は上記15秒を強制できないため、実機で停止時間を測る。
 
-接続失敗、WebSocket close、heartbeat不応答はすべて同じ処理とする。
+ONLINEでWebSocketが切れた時（closeまたはheartbeat不応答）にWi-Fiが接続中なら、`webSocket.disconnect()`のあと直ちに1回だけWebSocket接続を試す（ADR-026）。Cloudflare側からの切断はWi-Fiが生きたまま起き、この1回（約3秒）で戻る。成功したらONLINEへ戻り、`hello`を送る。
+
+接続失敗、上の1回の失敗、Wi-Fiが切れた状態での切断は、すべて次の処理とする。
 
 1. `webSocket.disconnect()`とクライアントの後始末
 2. `WiFi.mode(WIFI_OFF)`
@@ -209,7 +234,8 @@ CA bundleは、単一CAやcommon CAだけへ絞らず、Mozilla NSS root store�
 - `esp32:esp32` 3.3.11
 - IRremoteESP8266 2.9.0
 - arduinoWebSockets 2.7.2
-- パーティション: `Huge APP (3MB No OTA/1MB SPIFFS)`
+- パーティション: `Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)`（ADR-027）
+- ビルドとOTA用の配置は`firmware/release.sh`で行う
 - Upload Speed: 115200
 - シリアルモニタ: 115200 bps
 
@@ -217,7 +243,7 @@ CA bundleは、単一CAやcommon CAだけへ絞らず、Mozilla NSS root store�
 
 状態変化だけを出力する。
 
-- `boot reset_reason=<esp_reset_reason()の数値>`
+- `boot reset_reason=<esp_reset_reason()の数値> fw=<識別子> bad=<戻されたファームの識別子、なければ空>`
 - `diag ...`（起動時に診断記録を古い順に出す。§4.10）
 - `wifi_connected` / `wifi_failed status=<WiFi.status()の数値> reason=<Wi-Fi切断理由>`
 - `wifi_lost reason=<Wi-Fi切断理由>`（ONLINE中にWi-Fiが切れた時）
@@ -225,6 +251,8 @@ CA bundleは、単一CAやcommon CAだけへ絞らず、Mozilla NSS root store�
 - `ws_connected` / `ws_failed` / `ws_disconnected reason="<ライブラリの理由文字列>" wifi=<WiFi.status()> uptime_s=<秒>`
 - `offline_restart wifi_fails=<回数> ws_fails=<回数> time_fails=<回数>`
 - `ir_sent` / `invalid_frame`
+- `remote_restart`
+- `update_start size=<バイト>` / `update_done` / `update_failed stage=<段階>`
 
 SSID、パスワード、Bearer token、36文字payload、heartbeat成功、待機中の繰り返しログは出力しない。
 
@@ -232,7 +260,7 @@ SSID、パスワード、Bearer token、36文字payload、heartbeat成功、待�
 
 | 項目 | 見積もり |
 |---|---:|
-| Flash | 約1.2MB / 3MB |
+| Flash | 約1.19MB / 1.9MB |
 | RAM静的 | 約49KB |
 | TLS handshake一時ピーク | 30〜45KB |
 | RAMピーク | 約100KB / 320KB |
@@ -254,7 +282,25 @@ USBアダプタで運用している間はシリアルログが見えない。�
 
 `epoch`は時刻同期済みならUTC秒、未同期なら0。`up`は起動からの秒数。書き込みは状態が変わる時だけなので、通常運用では1日に数十回程度に収まる。`loop_stall`はesp_timerのコールバックからNVSを書かず、RTCメモリに印を残して次の起動時に記録する。
 
-読み方: ESP32をMacへUSB接続し、115200 bpsでシリアルモニタを開く。接続時のリセットで起動し、`diag ...`行が出る。
+読み方: 接続のたびに、まだ送っていない記録が`diag`フレームでCloudflareへ送られ、運用ログの`device_diag`に残る（ADR-027）。送った記録には印を付け、二度は送らない。Wi-Fiに一度もつながらない時は、ESP32をMacへUSB接続し、115200 bpsでシリアルモニタを開く。接続時のリセットで起動し、`diag ...`行が出る。
+
+### 4.11 ファーム更新（OTA、ADR-027）
+
+更新するかどうかはCloudflareが決める。ESP32が判断するのは「SHA-256が合うか」と「ONLINEに戻れたか」だけである。
+
+1. ESP32が`hello`で`fw`を名乗る
+2. デプロイ済みのファームと違えば、Cloudflareが`update <sha256> <size>`を送る
+3. ESP32はWebSocketを閉じ、焼き込み済みの`WS_HOST`の`/device/firmware`からDEVICE_TOKENを付けてHTTPSで取得する。URLは指示に含まれない
+4. 受信しながら空いているapp slotへ書き、SHA-256を計算する。大きさかSHA-256が違えば捨てて、今のファームのまま接続し直す
+5. 一致したら起動先を切り替えて再起動する
+6. 新しいファームはONLINEに到達した時に自分を有効と確定する。確定前に再起動した場合（電源断、§4.5の10分の再起動を含む）は、ブートローダーが前のファームへ戻す
+7. 戻されたESP32は`hello`に`bad=<戻されたファームの識別子>`を付け、Cloudflareは同じファームを再び送らない
+
+同じ起動中の更新の試行は3回までとする。受信が15秒止まったら中止する。
+
+2026-12-15の実測: 取得と書き込みに約20〜35秒、指示から新しいファームでONLINEに戻るまで約30〜45秒。デプロイ直後の1回目は古いファイルが返ってSHA-256不一致になることがあり、次の接続で成功した。
+
+Wi-Fiの設定を変えた時と、パーティションを変える時はUSBで書き込む（`firmware/release.sh --usb <port>`）。
 
 ## 5. Cloudflare
 
@@ -267,8 +313,11 @@ USBアダプタで運用している間はシリアルログが見えない。�
 - WebSocket Hibernation APIで接続を受け入れ、タグ`"device"`を付ける
 - 操作時は`ctx.getWebSockets("device")`で接続を取得する。そのうち`readyState`がOPENのものを、接続時刻（`serializeAttachment`の`connectedAt`）が新しい順に試し、最初に送れた1本で終える
 - 置き換えで閉じた古い接続は、ESP32がすでに捨てているとcloseの応答が来ず、1006で切れるまで（2026-11-12の実測で約17分）一覧に残る。これを送信先に選ばない
+- 命令には4文字の`id`を付けて送り、ESP32の`ok <id>` / `ng <id>`を3秒待つ（ADR-025）。応答がなければその接続を閉じる。再送はしない（ADR-005）。応答待ちの対応表はメモリだけに置く
+- `hello`を送ってきた接続には印（`serializeAttachment`の`acks`）を付ける。印のない接続は応答を返さない旧ファームとみなし、旧形式で送って待たない
 - 通常のJavaScript変数へ接続を保存した前提にしない
-- ESP32からアプリ用メッセージは来ないため、`webSocketMessage()`に業務処理を置かない
+- `webSocketMessage()`が扱うのは`ok` / `ng` / `hello` / `diag`だけとする（§4.3）。`hello`を受けた時に、ファーム更新が要るかを判断する（§4.11）
+- ファームと`manifest.json`（`fw`、`sha256`、`size`）はWorkerの静的アセットとして一緒にデプロイする。`run_worker_first`で直接の公開を止め、`/device/firmware`だけが返す
 - WebSocketプロトコルpingへのpongはCloudflare runtimeへ任せる
 
 ### 5.2 永続データと一発予約
@@ -350,8 +399,10 @@ iOSアプリは操作ごとに全項目を送る。
 | 入口 | 呼出元 | 動作 |
 |---|---|---|
 | `GET /device/ws` | ESP32 | WebSocket upgrade。認証成功で101。新接続を正とする |
-| `POST /command` | iPhone | 即時操作。設定を36文字へ変換してdevice socketへ書く |
-| `POST /light` | iPhone | 照明の即時操作。`{ "button": "on" \| "off" \| "eco" \| "mame" }`を8文字へ変換してdevice socketへ書く |
+| `GET /device/firmware` | ESP32 | デプロイ済みのファームを返す。DEVICE_TOKENが必要（§4.11） |
+| `POST /device/restart` | iPhone / curl | ESP32へ`restart`を送る。APP_TOKENが必要。202、未接続なら503 |
+| `POST /command` | iPhone | 即時操作。設定を36文字へ変換してdevice socketへ書き、ESP32の応答を待つ |
+| `POST /light` | iPhone | 照明の即時操作。`{ "button": "on" \| "off" \| "eco" \| "mame" }`を8文字へ変換してdevice socketへ書き、ESP32の応答を待つ |
 | `GET /schedule` | iPhone | 予約を早い順の配列で返す（なければ`[]`） |
 | `POST /schedule` | iPhone | 予約を1件追加する。2件あれば409 `schedule_full` |
 | `DELETE /schedule/{id}` | iPhone | 予約を1件取り消す。無い`id`も200 |
@@ -381,23 +432,29 @@ iOSアプリは操作ごとに全項目を送る。
 
 | HTTP | 意味 |
 |---|---|
-| 202 `{ "ok": true }` | Cloudflareが保持中のWebSocketで`send()`を呼び、同期的な例外が出なかった |
+| 202 `{ "ok": true }` | ESP32が赤外線を送り、`ok`を返した（ADR-025） |
 | 400 `bad_request` | エアコン設定が不正 |
 | 401 `unauthorized` | APP_TOKENが不一致 |
 | 503 `device_offline` | device socketがない、切断済みと判定された、または`send()`が同期的に例外 |
+| 504 `device_timeout` | 送ったが、ESP32の応答が3秒以内に来なかった。その接続は閉じる |
+| 500 `device_rejected` | ESP32が`ng`を返した（Cloudflareの生成した本体が不正） |
 | 500 `server_error` | Cloudflareコードまたはストレージの予期しない失敗 |
 
-HTTP 202はESP32の処理完了やエアコンの受理を意味しない。ESP32が突然電源断した直後などは、Cloudflareが古いsocketをまだ接続中と扱い、202を返すことがある。アプリケーション用PING/PONGは追加せず、この不確実性を許容する。
+HTTP 202は「ESP32が赤外線を出した」ことを意味する。エアコンや照明が受理したかは分からない（ADR-012）。504の命令は再送しない。応答が3秒より遅れただけの場合は、504でも赤外線は出ている。
+
+応答を返さない旧ファームの接続では、202は従来どおり「`send()`が例外にならなかった」だけを意味する。
 
 ### 5.6 運用ログ
 
 各行をJSONとし、`time`と`event`だけを必須にする。
 
 - `device_connected` / `device_disconnected`
-- `command_sent` / `command_offline`
-- `light_sent` / `light_offline`（`button`を付ける）
+- `device_hello`（`fw`、`reset`、`up`、`heap`、`rssi`、あれば`bad`）/ `device_diag`（§4.10の1件）
+- `device_restart_sent` / `device_update_sent`（`from`、`to`）/ `device_update_skipped`（`fw`）
+- `command_sent` / `command_offline` / `command_failed`（`result`は`timeout`か`rejected`）
+- `light_sent` / `light_offline` / `light_failed`（`button`を付ける）
 - `schedule_set` / `schedule_full` / `schedule_deleted`
-- `schedule_fired_sent` / `schedule_fired_offline`
+- `schedule_fired_sent` / `schedule_fired_offline` / `schedule_fired_failed`
 - `server_error`
 
 Bearer token、36文字・8文字payload、エアコン設定、heartbeat成功、通常待機は記録しない。
@@ -408,7 +465,7 @@ Bearer token、36文字・8文字payload、エアコン設定、heartbeat成功�
 - URLSessionでCloudflareのHTTPS APIだけを呼ぶ
 - 設定値の正本を端末へローカル保存する
 - 操作ごとに全設定を送る
-- 202は「送信要求を受け付けました」と表示し、「エアコンが動きました」と表示しない
+- 202は「赤外線を送信しました」と表示し、「エアコンが動きました」と表示しない
 - 予約は一覧取得・1件追加・1件取消・全取消だけとし、操作画面の中に置く（別画面は設定だけ）
 - 照明は操作画面の先頭に4ボタン（全灯、ECO、常夜灯、消灯）を置き、押したボタンを`POST /light`で1回だけ送る。照明の状態は保存も表示もしない
 - 予約は最大2件。予約中のものは操作画面上部に並べ、1件ずつ取り消せる。2件あるときの追加はエラーとして伝える
@@ -455,6 +512,7 @@ App Intents（`Shared/Intents.swift`）を iOS 側の操作 API とし、アプ�
 | 401 | APP_TOKEN設定不一致 |
 | 409 | 予約が2件ある。どれかを取り消してから入れる |
 | 503 | ESP32の電源、家庭Wi-Fi、接続を確認 |
+| 504 | ESP32から応答がなかった。数秒待って、もう一度操作する |
 | 500 | Cloudflareログを確認 |
 
 ## 7. 赤外線データ生成
@@ -575,13 +633,16 @@ Emitter ─────────── GND
 | アプリが401 | APP_TOKEN不一致 | Worker secretとアプリ設定を合わせる |
 | アプリが503 | Cloudflareが利用可能なESP32接続を持っていない | ESP32電源、家庭Wi-Fi、ルーターを順に確認 |
 | アプリが500 | Cloudflare側の失敗 | Worker Logsを確認。ESP32は再起動しない |
-| 202だがエアコンが動かない | 古いsocketへ送った、ESP32未処理、赤外線未達、エアコン未受理のいずれか | ESP32の再接続を最大「現在の接続試行時間＋30秒程度」待ち、一度だけ再操作する。続くなら電源、IR LED、USBシリアルを確認 |
+| アプリが504 | 送った接続が死んでいた（切断の直後）か、ESP32の応答が遅れた | 数秒待って一度だけ再操作する。続くなら運用ログの`device_hello` / `device_diag`を確認 |
+| 202だがエアコンが動かない | 赤外線未達、エアコン未受理のいずれか | 一度だけ再操作する。続くならIR LEDの向きと距離、電源を確認 |
 | Wi-Fi接続ログは出るがWebSocket失敗が続く | 接続先、DEVICE_TOKEN、時刻、証明書、CA bundleのいずれか | シリアルログとbundleの生成元・取得日を確認する |
 | 送信時にESP32が再起動 | 電源または過電流の可能性 | 5V、3.3V、各LED電流を測る |
-| 503が10分以上続く、または繰り返す | ESP32が自力で戻れていない | ESP32をMacへつなぎ、`diag`行（§4.10）で再起動理由と失敗段階を確認する |
+| 503が10分以上続く、または繰り返す | ESP32が自力で戻れていない | 次に接続した時の`device_hello` / `device_diag`（§4.10）で再起動理由と失敗段階を確認する。一度も戻らなければESP32をMacへつなぐ |
+| 切断が多い | Cloudflare側からの切断（2026-12-14以降、数分〜20分おき）か、Wi-Fi | `device_diag`の`ev=ws_lost`を見る。`a=3`（Wi-Fi接続中）なら前者で、§4.5の即時再接続で約3秒で戻る |
+| ファームを直したい | — | `firmware/release.sh`のあと`npm run deploy`。`device_update_sent`と、新しい`fw`の`device_hello`を確認する（§4.11） |
 | 予約だけ動かない | 予約、Alarm、発火時接続のいずれか | `GET /schedule`、次に予約発火ログを確認 |
 
-管理対象は、Workerプロジェクト1つ、Durable Object 1個、secret 2つ、予約最大2件、ESP32ファーム1つ、iOSアプリ1つだけとする。
+管理対象は、Workerプロジェクト1つ（デプロイ済みファーム1つを含む）、Durable Object 1個、secret 2つ、予約最大2件、ESP32ファーム1つ、iOSアプリ1つだけとする。
 
 ## 10. 検証と完了条件
 

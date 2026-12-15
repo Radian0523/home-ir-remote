@@ -1,11 +1,13 @@
 import Foundation
 
-// Cloudflare の HTTPS API だけを呼ぶ（design.md §6）。202 は「送信要求を受け付けた」だけを意味する。
+// Cloudflare の HTTPS API だけを呼ぶ（design.md §6）。202 は「ESP32 が赤外線を出した」を意味する（ADR-025）。
+// エアコンや照明が受理したかは分からない（ADR-012）。
 enum CommandOutcome: Equatable {
     case accepted  // 202
     case badRequest  // 400
     case unauthorized  // 401
     case deviceOffline  // 503
+    case deviceTimeout  // 504: ESP32 から応答がなかった（ADR-025）
     case serverError  // 500
     case unexpected(Int)  // それ以外の HTTP
     case network(String)  // 通信できなかった
@@ -14,10 +16,11 @@ enum CommandOutcome: Equatable {
     /// design.md §6 の表に対応する表示文言
     var message: String {
         switch self {
-        case .accepted: "送信要求を受け付けました"
+        case .accepted: "赤外線を送信しました"
         case .badRequest: "設定の送信形式に不具合があります（アプリの問題）"
         case .unauthorized: "APP_TOKEN が Worker の設定と一致しません"
         case .deviceOffline: "ESP32 が接続していません。電源、家庭 Wi-Fi、ルーターを確認してください"
+        case .deviceTimeout: "ESP32 から応答がありませんでした。数秒待って、もう一度操作してください"
         case .serverError: "Cloudflare 側でエラーが起きました。Worker のログを確認してください"
         case .unexpected(let code): "想定外の応答です（HTTP \(code)）"
         case .network(let detail): "通信できませんでした: \(detail)"
@@ -62,6 +65,7 @@ struct APIClient {
             case 400: return .badRequest
             case 401: return .unauthorized
             case 503: return .deviceOffline
+            case 504: return .deviceTimeout
             case 500: return .serverError
             default: return .unexpected(http.statusCode)
             }

@@ -1,8 +1,9 @@
 // Worker 入口（design.md §5.5）。認証境界とルーティングだけを持つ。
-// 入口（§5.5）: GET /device/ws、POST /command、POST /light、GET/POST/DELETE /schedule、DELETE /schedule/{id}
+// 入口（§5.5）: GET /device/ws、GET /device/firmware、POST /device/restart、
+//               POST /command、POST /light、GET/POST/DELETE /schedule、DELETE /schedule/{id}
 
 import { bearerMatches } from "./auth";
-import { Home, type Env } from "./home";
+import { Home, type DeliveryResult, type Env } from "./home";
 import { log } from "./log";
 import { validateExecuteAt, validateLight, validateSetting } from "./validate";
 
@@ -13,6 +14,13 @@ function json(status: number, body: unknown): Response {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
+}
+
+/** 命令の結果を HTTP へ写す（§5.5、ADR-025）。202 は「ESP32 が赤外線を出した」 */
+function deliveryResponse(result: DeliveryResult): Response {
+  if (result.ok) return json(202, { ok: true });
+  const status = result.error === "device_offline" ? 503 : result.error === "device_timeout" ? 504 : 500;
+  return json(status, { error: result.error });
 }
 
 export default {
@@ -30,6 +38,30 @@ export default {
         const stub = env.HOME.get(env.HOME.idFromName("home"));
         return stub.fetch(request);
       }
+      if (url.pathname === "/device/firmware") {
+        // ADR-027: ESP32 だけが取得できる。ファームには Wi-Fi パスワードと DEVICE_TOKEN が入っている
+        if (request.method !== "GET") return json(405, { error: "method_not_allowed" });
+        if (!(await bearerMatches(request.headers.get("Authorization"), env.DEVICE_TOKEN))) {
+          return json(401, { error: "unauthorized" });
+        }
+        const asset = await env.ASSETS.fetch("https://assets.invalid/firmware.bin");
+        if (!asset.ok) return json(404, { error: "not_found" });
+        // 全体を読んでから返す（Content-Length を付けるため。ESP32 は chunked を解釈しない）
+        const body = await asset.arrayBuffer();
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream", "content-length": String(body.byteLength), "cache-control": "no-store" },
+        });
+      }
+      if (url.pathname === "/device/restart") {
+        if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
+        if (!(await bearerMatches(request.headers.get("Authorization"), env.APP_TOKEN))) {
+          return json(401, { error: "unauthorized" });
+        }
+        const stub = env.HOME.get(env.HOME.idFromName("home"));
+        const result = await stub.restart();
+        return result.ok ? json(202, { ok: true }) : json(503, { error: result.error });
+      }
       if (url.pathname === "/command") {
         if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
         if (!(await bearerMatches(request.headers.get("Authorization"), env.APP_TOKEN))) {
@@ -45,7 +77,7 @@ export default {
         if (!v.ok) return json(400, { error: "bad_request" });
         const stub = env.HOME.get(env.HOME.idFromName("home"));
         const result = await stub.command(v.value);
-        return result.ok ? json(202, { ok: true }) : json(503, { error: result.error });
+        return deliveryResponse(result);
       }
       if (url.pathname === "/light") {
         if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
@@ -62,7 +94,7 @@ export default {
         if (!v.ok) return json(400, { error: "bad_request" });
         const stub = env.HOME.get(env.HOME.idFromName("home"));
         const result = await stub.light(v.value);
-        return result.ok ? json(202, { ok: true }) : json(503, { error: result.error });
+        return deliveryResponse(result);
       }
       if (url.pathname === "/schedule" || url.pathname.startsWith("/schedule/")) {
         if (!(await bearerMatches(request.headers.get("Authorization"), env.APP_TOKEN))) {

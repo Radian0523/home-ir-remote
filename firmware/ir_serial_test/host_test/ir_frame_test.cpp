@@ -52,6 +52,20 @@ int main() {
   check(!ir_frame::parse("01A359A6", 8, st), "8文字はエアコンとしては拒否");
   check(!ir_frame::parseLight(good, 36, code), "36文字は照明としては拒否");
 
+  // id 付きの形式（ADR-025）
+  char id[ir_frame::kIdLength + 1];
+  const char *body = nullptr;
+  size_t bodyLen = 0;
+  const char *withId = "0A1F:01A359A6";
+  check(ir_frame::splitId(withId, 13, id, body, bodyLen) && std::strcmp(id, "0A1F") == 0 && bodyLen == 8 &&
+            ir_frame::parseLight(body, bodyLen, code) && code == 0x01A359A6u,
+        "id付き: id と本体に分ける");
+  check(!ir_frame::splitId("0a1f:01A359A6", 13, id, body, bodyLen), "id付き: 小文字の id は拒否");
+  check(!ir_frame::splitId("0A1F 01A359A6", 13, id, body, bodyLen), "id付き: 区切りが ':' でなければ拒否");
+  check(!ir_frame::splitId("0A1F", 4, id, body, bodyLen), "id付き: id だけは拒否");
+  check(!ir_frame::splitId(good, 36, id, body, bodyLen), "id付き: id なしの36文字は対象外");
+  check(!ir_frame::splitId(nullptr, 13, id, body, bodyLen), "id付き: nullptr は拒否");
+
   std::printf("%s (%d failures)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

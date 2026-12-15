@@ -30,3 +30,9 @@ docs/circuit/build.log
 
 # ホスト側テストのバイナリ
 firmware/ir_serial_test/host_test/ir_frame_test
+
+# OTA 用のファーム（Wi-Fi パスワードと DEVICE_TOKEN を含む）。firmware/release.sh が置く
+cloudflare/firmware-assets/*
+!cloudflare/firmware-assets/.gitkeep
+# テスト用の偽ファーム
+!cloudflare/test/fixtures/firmware-assets/firmware.bin

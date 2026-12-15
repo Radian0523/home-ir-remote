@@ -1,5 +1,6 @@
 // ir_frame.h — 機器向けテキストを赤外線データへ変換する（design.md §4.3）
 //   36文字 → エアコンの18バイト / 8文字 → 照明の NEC 32bit（ADR-022）
+//   "<id>:<HEX>" の id の切り出し（ADR-025）
 //
 // 本番ファーム aircon_bridge でも同じ内容を使う。Arduino IDE はスケッチ外の
 // ヘッダを参照できないため、段階3で aircon_bridge/ へコピーし、両方を同一に保つ。
@@ -46,6 +47,23 @@ inline bool parseLight(const char *text, size_t len, uint32_t &code) {
     v = (v << 4) | d;
   }
   code = v;
+  return true;
+}
+
+// "<id>:<HEX>" から id を切り出す（ADR-025）。先頭4文字が大文字16進で5文字目が ':' なら true を返し、
+// id（終端 NUL 付き）と、':' の後ろの位置・長さを返す。HEX 部分の検査は parse / parseLight が行う。
+constexpr size_t kIdLength = 4;
+
+inline bool splitId(const char *text, size_t len, char id[kIdLength + 1], const char *&body, size_t &bodyLen) {
+  if (text == nullptr || len <= kIdLength || text[kIdLength] != ':') return false;
+  for (size_t i = 0; i < kIdLength; i++) {
+    uint8_t d;
+    if (!hexValue(text[i], d)) return false;
+    id[i] = text[i];
+  }
+  id[kIdLength] = '\0';
+  body = text + kIdLength + 1;
+  bodyLen = len - kIdLength - 1;
   return true;
 }
 

@@ -15,7 +15,7 @@ export default defineConfig({
       {
         plugins: [
           cloudflareTest({
-            wrangler: { configPath: "./wrangler.toml" },
+            wrangler: { configPath: "./wrangler.test.toml" },
             // 試験用 secret。本番は wrangler secret put で登録する
             miniflare: {
               bindings: { DEVICE_TOKEN: "test-device-token", APP_TOKEN: "test-app-token" },

@@ -1,19 +1,22 @@
 // ---------------------------------------------------------------------------
 //  aircon_bridge.ino — 本番ファーム（design.md §4）
 //
-//  責務は3つだけ（§4.1）:
+//  責務（§4.1）:
 //    1. Wi-Fi へ接続する
 //    2. Cloudflare との WebSocket over TLS 接続を維持する
-//    3. 正しい36文字（エアコン）または8文字（照明）を赤外線で送信する
+//    3. 正しい36文字（エアコン）または8文字（照明）を赤外線で送信し、結果を返す（ADR-025）
+//    4. 接続のたびに自分の状態を報告し、指示されたら再起動・ファーム更新をする（ADR-027）
 //
 //  状態機械:
 //    BOOT → CONNECTING（Wi-Fi 15s → 必要時だけ NTP 10s → WebSocket 15s）→ ONLINE
-//    接続失敗 / WebSocket close / heartbeat 不応答 → TEARDOWN → OFF_WAIT（30s）→ CONNECTING
+//    ONLINE で切断し Wi-Fi が生きている → WebSocket だけ直ちに1回つなぎ直す（ADR-026）
+//    接続失敗 / 上の1回が失敗 / Wi-Fi 切断 → TEARDOWN → OFF_WAIT（30s）→ CONNECTING
 //    ONLINE に10分戻れない、または loop() が5分進まない → 診断記録を残して再起動（ADR-021）
 //
 //  ボード設定（§4.7）:
 //    esp32:esp32 3.3.11 / IRremoteESP8266 2.9.0 / arduinoWebSockets 2.7.2
-//    Partition: Huge APP (3MB No OTA/1MB SPIFFS) / Upload Speed 115200
+//    Partition: Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS) / Upload Speed 115200
+//    ビルドと OTA 用の配置は firmware/release.sh を使う
 //
 //  試験用ビルド（段階5）:
 //    下の AIRCON_DEBUG_HEAP のコメントを外すと、ws_connected / ws_failed 行に free heap と
@@ -29,6 +32,12 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
+#include <NetworkClientSecure.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <mbedtls/sha256.h>
 #include <IRremoteESP8266.h>
 #include <IRsend.h>
 #include <esp_task_wdt.h>
@@ -41,6 +50,10 @@
 #include "ir_frame.h"
 #include "secrets.h"     // WIFI_SSID, WIFI_PASSWORD, WS_HOST, WS_PORT, WS_PATH, DEVICE_TOKEN
 #include "ca_bundle.h"   // ca_bundle[], ca_bundle_len（Mozilla full bundle）
+
+// ADR-027: OTA で入った新しいファームを、起動しただけでは有効と確定しない。
+// ONLINE に到達した時に自分で確定する。確定前に再起動すると、ブートローダーが前のファームへ戻す
+extern "C" bool verifyRollbackLater() { return true; }
 
 namespace {
 
@@ -58,6 +71,9 @@ constexpr uint8_t kHeartbeatFailures = 2;
 constexpr uint32_t kOfflineRestartMs = 600000;   // ONLINE 以外が10分続いたら再起動（ADR-021）
 constexpr uint32_t kLoopStallRestartMs = 300000;  // loop() が5分進まなければ再起動。CONNECTING 最悪約160sより長い
 constexpr uint64_t kStallCheckPeriodUs = 10000000;  // 10s
+constexpr uint32_t kUpdateIdleTimeoutMs = 15000;    // OTA の受信がこの時間止まったら中止
+constexpr size_t kUpdateMaxSize = 0x1E0000;         // app slot の大きさ（Minimal SPIFFS）
+constexpr uint8_t kUpdateMaxFailures = 3;           // 同じ起動中に OTA を試す回数の上限
 #ifdef AIRCON_DEBUG_HEAP
 constexpr uint32_t kHeapReportIntervalMs = 300000;  // 5分
 uint32_t lastHeapReportAt = 0;
@@ -86,6 +102,17 @@ int8_t lastRssi = 0;
 
 // loop() が最後に回った時刻。esp_timer から見張る
 volatile uint32_t loopAliveAt = 0;
+
+// ---- 状態の報告・再起動・OTA（ADR-027）---------------------------------------
+int bootResetReason = 0;
+char fwId[17] = "";   // 動いているファームの識別子（イメージ SHA-256 の先頭16桁）
+char badFwId[17] = "";  // 起動に失敗して戻されたファームがあれば、その識別子
+// WebSocket イベントから loop() へ渡す指示。イベント内では再起動も更新もしない
+volatile bool restartRequested = false;
+volatile bool updateRequested = false;
+char updateSha256[65] = "";
+size_t updateSize = 0;
+uint8_t updateFailures = 0;
 
 WebSocketsClient webSocket;
 IRsend irsend(kIrLedPin);
@@ -151,6 +178,8 @@ uint32_t nowEpoch() {
   return t >= kMinValidTime ? static_cast<uint32_t>(t) : 0;
 }
 
+const char *codeName(uint8_t code);
+
 void push(const Event &ev) {
   ring.events[ring.next] = ev;
   ring.next = (ring.next + 1) % kEvents;
@@ -160,6 +189,25 @@ void push(const Event &ev) {
 void record(Code code, int8_t rssi, uint8_t a, uint8_t b = 0, uint16_t c = 0, uint16_t d = 0,
             uint16_t e = 0) {
   push(Event{nowEpoch(), millis() / 1000, code, rssi, a, b, c, d, e, 0});
+}
+
+// まだ Cloudflare へ送っていない記録を、古い順に1件ずつ send へ渡す（ADR-027）。
+// Event::reserved を「送信済み」の印に使う。send が false を返したらそこでやめ、次の接続で続きを送る
+template <typename Send>
+void sendUnsent(Send send) {
+  bool changed = false;
+  for (size_t i = 0; i < kEvents; ++i) {
+    Event &ev = ring.events[(ring.next + i) % kEvents];
+    if (ev.code == 0 || ev.reserved != 0) continue;
+    char line[112];
+    snprintf(line, sizeof(line), "diag epoch=%lu up=%lu ev=%s rssi=%d a=%u b=%u c=%u d=%u e=%u",
+             static_cast<unsigned long>(ev.epoch), static_cast<unsigned long>(ev.uptimeS),
+             codeName(ev.code), ev.rssi, ev.a, ev.b, ev.c, ev.d, ev.e);
+    if (!send(line)) break;
+    ev.reserved = 1;
+    changed = true;
+  }
+  if (changed) prefs.putBytes("ring", &ring, sizeof(ring));
 }
 
 const char *codeName(uint8_t code) {
@@ -211,6 +259,39 @@ bool feedTaskWdtFromIdle1() {
   return true;
 }
 
+// §4.3 / §4.4: 正しい36文字（エアコン）か8文字（照明、ADR-022）だけを同期送信する
+bool sendIr(const char *text, size_t length) {
+  if (length == ir_frame::kLightTextLength) {
+    uint32_t code;
+    if (!ir_frame::parseLight(text, length, code)) return false;
+    irsend.sendNEC(code, kNECBits);
+    return true;
+  }
+  uint8_t stateBytes[ir_frame::kStateLength];
+  if (!ir_frame::parse(text, length, stateBytes)) return false;
+  irsend.send(MITSUBISHI_AC, stateBytes, ir_frame::kStateLength);
+  return true;
+}
+
+// "update <sha256 64桁> <size>" の引数を検査して覚える（ADR-027）。形式外は黙って捨てる
+void requestUpdate(const char *args, size_t length) {
+  if (length < 66 || length > 74 || args[64] != ' ') return;
+  for (size_t i = 0; i < 64; ++i) {
+    const char c = args[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return;
+  }
+  size_t size = 0;
+  for (size_t i = 65; i < length; ++i) {
+    if (args[i] < '0' || args[i] > '9') return;
+    size = size * 10 + static_cast<size_t>(args[i] - '0');
+  }
+  if (size == 0 || size > kUpdateMaxSize) return;
+  memcpy(updateSha256, args, 64);
+  updateSha256[64] = '\0';
+  updateSize = size;
+  updateRequested = true;
+}
+
 // ---- WebSocket イベント ----------------------------------------------------------
 void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   switch (type) {
@@ -228,24 +309,28 @@ void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
     }
 
     case WStype_TEXT: {
-      // §4.3 / §4.4: 正しい36文字（エアコン）か8文字（照明、ADR-022）だけを同期送信。応答は返さない
-      if (length == ir_frame::kLightTextLength) {
-        uint32_t code;
-        if (!ir_frame::parseLight(reinterpret_cast<const char *>(payload), length, code)) {
-          logEvent("invalid_frame");
-          break;
-        }
-        irsend.sendNEC(code, kNECBits);
-        logEvent("ir_sent");
+      const char *text = reinterpret_cast<const char *>(payload);
+      // ADR-027: 再起動と更新の指示。ここでは印を付けるだけで、実行は loop() が行う
+      if (length == 7 && memcmp(text, "restart", 7) == 0) {
+        restartRequested = true;
         break;
       }
-      uint8_t stateBytes[ir_frame::kStateLength];
-      if (!ir_frame::parse(reinterpret_cast<const char *>(payload), length, stateBytes)) {
-        logEvent("invalid_frame");
+      if (length > 7 && memcmp(text, "update ", 7) == 0) {
+        requestUpdate(text + 7, length - 7);
         break;
       }
-      irsend.send(MITSUBISHI_AC, stateBytes, ir_frame::kStateLength);
-      logEvent("ir_sent");
+      // ADR-025: "<id>:<HEX>" なら送信後に結果を返す。id なしの旧形式は応答を返さない
+      char id[ir_frame::kIdLength + 1];
+      const char *body = text;
+      size_t bodyLen = length;
+      const bool hasId = ir_frame::splitId(text, length, id, body, bodyLen);
+      const bool sent = sendIr(body, bodyLen);
+      logEvent(sent ? "ir_sent" : "invalid_frame");
+      if (hasId) {
+        char reply[3 + ir_frame::kIdLength + 1];
+        snprintf(reply, sizeof(reply), "%s %s", sent ? "ok" : "ng", id);
+        webSocket.sendTXT(reply);
+      }
       break;
     }
 
@@ -337,6 +422,113 @@ bool connectWebSocket() {
   return true;
 }
 
+// ---- ONLINE になった時の処理（ADR-027）------------------------------------------
+// パーティションのイメージ SHA-256 の先頭16桁を out へ書く。読めなければ空文字
+void imageId(const esp_partition_t *part, char out[17]) {
+  uint8_t sha[32];
+  out[0] = '\0';
+  if (part == nullptr || esp_partition_get_sha256(part, sha) != ESP_OK) return;
+  for (size_t i = 0; i < 8; ++i) snprintf(out + 2 * i, 3, "%02x", sha[i]);
+}
+
+void enterOnline() {
+  state = State::Online;
+  wifiFails = wsFails = timeFails = 0;
+  // OTA 直後なら、ここで初めて新しいファームを有効と確定する（確定済みなら何もしない）
+  esp_ota_mark_app_valid_cancel_rollback();
+
+  char hello[128];
+  int n = snprintf(hello, sizeof(hello), "hello fw=%s reset=%d up=%lu heap=%u rssi=%d", fwId,
+                   bootResetReason, millis() / 1000, static_cast<unsigned>(ESP.getFreeHeap()),
+                   static_cast<int>(WiFi.RSSI()));
+  if (badFwId[0] != '\0' && n > 0 && static_cast<size_t>(n) < sizeof(hello)) {
+    snprintf(hello + n, sizeof(hello) - static_cast<size_t>(n), " bad=%s", badFwId);
+  }
+  webSocket.sendTXT(hello);
+  diag::sendUnsent([](const char *line) { return webSocket.sendTXT(line); });
+}
+
+// ---- OTA（ADR-027）---------------------------------------------------------------
+// 焼き込み済みのホストの固定パスから取得し、SHA-256 が一致した時だけ起動先を切り替える。
+// 成功したら true（呼び出し側が再起動する）。失敗したら今のファームのまま false
+bool performUpdate() {
+  Serial.printf("update_start size=%u\n", static_cast<unsigned>(updateSize));
+  webSocket.disconnect();  // TLS を2本同時に持たない（heap）
+
+  NetworkClientSecure client;
+  client.setCACertBundle(ca_bundle, ca_bundle_len);
+  HTTPClient http;
+  http.setTimeout(kUpdateIdleTimeoutMs);
+  if (!http.begin(client, WS_HOST, WS_PORT, "/device/firmware", true)) {
+    logEvent("update_failed stage=begin");
+    return false;
+  }
+  http.addHeader("Authorization", "Bearer " DEVICE_TOKEN);
+  const int status = http.GET();
+  if (status != 200 || http.getSize() != static_cast<int>(updateSize)) {
+    Serial.printf("update_failed stage=http status=%d size=%d\n", status, http.getSize());
+    http.end();
+    return false;
+  }
+  if (!Update.begin(updateSize)) {
+    logEvent("update_failed stage=begin_flash");
+    http.end();
+    return false;
+  }
+
+  mbedtls_sha256_context sha;
+  mbedtls_sha256_init(&sha);
+  mbedtls_sha256_starts(&sha, 0);
+  static uint8_t buf[1024];
+  NetworkClient *stream = http.getStreamPtr();
+  size_t done = 0;
+  uint32_t lastDataAt = millis();
+  bool ok = true;
+  while (done < updateSize) {
+    loopAliveAt = millis();  // loop() 停止の見張りに、進んでいることを伝える
+    const int avail = stream->available();
+    if (avail > 0) {
+      const size_t want = min(min(static_cast<size_t>(avail), sizeof(buf)), updateSize - done);
+      const int n = stream->readBytes(buf, want);
+      if (n <= 0 || Update.write(buf, static_cast<size_t>(n)) != static_cast<size_t>(n)) {
+        ok = false;
+        break;
+      }
+      mbedtls_sha256_update(&sha, buf, static_cast<size_t>(n));
+      done += static_cast<size_t>(n);
+      lastDataAt = millis();
+    } else if (!stream->connected() || millis() - lastDataAt >= kUpdateIdleTimeoutMs) {
+      ok = false;
+      break;
+    }
+    delay(1);
+  }
+  http.end();
+
+  uint8_t digest[32];
+  mbedtls_sha256_finish(&sha, digest);
+  mbedtls_sha256_free(&sha);
+  char hex[65];
+  for (size_t i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+
+  if (!ok) {
+    Serial.printf("update_failed stage=download done=%u\n", static_cast<unsigned>(done));
+    Update.abort();
+    return false;
+  }
+  if (strcmp(hex, updateSha256) != 0) {
+    logEvent("update_failed stage=sha256");
+    Update.abort();
+    return false;
+  }
+  if (!Update.end(true)) {
+    Serial.printf("update_failed stage=end error=%d\n", static_cast<int>(Update.getError()));
+    return false;
+  }
+  logEvent("update_done");
+  return true;
+}
+
 // ---- TEARDOWN（§4.5: 後始末 → Wi-Fi OFF → 30秒待機）----------------------------
 void teardown() {
   webSocket.disconnect();
@@ -373,7 +565,10 @@ void setup() {
 
   // reset_reason: 1 POWERON, 3 SW, 4 PANIC, 5 INT_WDT, 6 TASK_WDT, 7 WDT, 9 BROWNOUT
   const int resetReason = static_cast<int>(esp_reset_reason());
-  Serial.printf("boot reset_reason=%d\n", resetReason);
+  bootResetReason = resetReason;
+  imageId(esp_ota_get_running_partition(), fwId);
+  imageId(esp_ota_get_last_invalid_partition(), badFwId);
+  Serial.printf("boot reset_reason=%d fw=%s bad=%s\n", resetReason, fwId, badFwId);
   diag::begin(resetReason);
 
   // loop() 停止の見張り（ADR-021）。Task WDT の5秒は IDLE1 用のまま変えない
@@ -398,8 +593,7 @@ void loop() {
   switch (state) {
     case State::Connecting:
       if (connectWifi() && syncTimeIfNeeded() && connectWebSocket()) {
-        state = State::Online;
-        wifiFails = wsFails = timeFails = 0;
+        enterOnline();
       } else {
         state = State::Teardown;
       }
@@ -422,7 +616,36 @@ void loop() {
         diag::record(diag::kWsLost, static_cast<int8_t>(WiFi.RSSI()),
                      static_cast<uint8_t>(wifiStatus), kind);
         offlineSince = millis();
+        // ADR-026: Wi-Fi が生きていれば WebSocket だけを直ちに1回つなぎ直す。失敗したら30秒待機へ
+        if (wifiStatus == static_cast<int>(WL_CONNECTED)) {
+          webSocket.disconnect();
+          if (connectWebSocket()) {
+            enterOnline();
+            break;
+          }
+        }
         state = State::Teardown;
+        break;
+      }
+      if (restartRequested) {
+        logEvent("remote_restart");
+        Serial.flush();
+        webSocket.disconnect();
+        ESP.restart();
+      }
+      if (updateRequested) {
+        updateRequested = false;
+        // 同じ起動中に失敗を繰り返さない（接続のたびに指示が来るため）
+        if (updateFailures < kUpdateMaxFailures) {
+          if (performUpdate()) {
+            Serial.flush();
+            ESP.restart();
+          }
+          ++updateFailures;
+          offlineSince = millis();
+          state = State::Teardown;
+          break;
+        }
       }
 #ifdef AIRCON_DEBUG_HEAP
       if (millis() - lastHeapReportAt >= kHeapReportIntervalMs) {
