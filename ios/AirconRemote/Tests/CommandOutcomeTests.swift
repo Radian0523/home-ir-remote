@@ -6,12 +6,12 @@ import XCTest
 final class CommandOutcomeTests: XCTestCase {
     func testAcceptedDoesNotClaimTheAirconMoved() {
         XCTAssertTrue(CommandOutcome.accepted.isSuccess)
-        XCTAssertEqual(CommandOutcome.accepted.message, "送信要求を受け付けました")
+        XCTAssertEqual(CommandOutcome.accepted.message, "赤外線を送信しました")
         XCTAssertFalse(CommandOutcome.accepted.message.contains("動きました"))
     }
 
     func testFailuresAreNotSuccess() {
-        for o in [CommandOutcome.badRequest, .unauthorized, .deviceOffline, .serverError, .unexpected(418), .network("x"), .notConfigured] {
+        for o in [CommandOutcome.badRequest, .unauthorized, .deviceOffline, .deviceTimeout, .serverError, .unexpected(418), .network("x"), .notConfigured] {
             XCTAssertFalse(o.isSuccess, "\(o)")
             XCTAssertFalse(o.message.isEmpty)
         }

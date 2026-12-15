@@ -8,10 +8,12 @@ iPhone → Cloudflare Worker / Durable Object → WebSocket (TLS) → ESP32 → 
 ## 何ができるか
 
 - iPhone アプリから電源・モード・温度・風量・風向を設定して即時送信
-- 「この時刻にこの設定で」の一発予約 1 件（Durable Object の Alarm で発火）
+- 「この時刻にこの設定で」の一発予約を 2 件まで（Durable Object の Alarm で発火。ADR-024）
 - 照明（オーデリック）を全灯・ECO・常夜灯・消灯の 4 ボタンで操作（ADR-022）
 - アプリを開かずに操作: ショートカット、Siri、Spotlight、アクションボタン、ホーム / ロック画面のウィジェット、コントロールセンター（App Intents。ADR-023）
-- ESP32 は常時 WebSocket 接続。切断後は 30 秒周期で再接続し、10 分戻れなければ自動で再起動（ADR-021）
+- ESP32 は常時 WebSocket 接続。Wi-Fi が生きたまま切れた時は約 3 秒でつなぎ直し、それ以外は 30 秒周期で再接続する。10 分戻れなければ自動で再起動（ADR-017, 021, 026）
+- ESP32 は赤外線を送ったら応答を返し、アプリの「送信しました」は ESP32 が実際に送ったことを示す（ADR-025）
+- ESP32 の状態と診断記録を Cloudflare のログで読める。遠隔で再起動でき、ファームは `wrangler deploy` だけで更新される（OTA、失敗時は自動で前のファームへ戻る。ADR-027）
 - 外出先からも同じ操作（LAN 直通経路は作らず、クラウド経由のみ。ADR-002）
 
 ## 構成
@@ -23,17 +25,17 @@ iPhone → Cloudflare Worker / Durable Object → WebSocket (TLS) → ESP32 → 
  Cloudflare Worker ── 認証・API (/command, /light, /schedule)
     │  RPC
     ▼
- Durable Object "home" ── エアコンの 18 バイト / 照明の NEC コードを生成、予約 1 件を保持、Alarm
+ Durable Object "home" ── エアコンの 18 バイト / 照明の NEC コードを生成、予約 2 件まで保持、Alarm、ファーム配布
     │  WebSocket over TLS (Hibernation)、Bearer(DEVICE_TOKEN)
     ▼
- ESP32-WROOM-32 ── 36 文字（エアコン）/ 8 文字（照明）の HEX を受けて IRremoteESP8266 で送信するだけ
+ ESP32-WROOM-32 ── 36 文字（エアコン）/ 8 文字（照明）の HEX を受けて IRremoteESP8266 で送信し、結果を返す
     │  GPIO4 → S8050 → IR LED ×3 (940nm)
     ▼
  三菱電機 エアコン (MITSUBISHI_AC, 144 bit) / オーデリック 照明 (NEC, 32 bit)
 ```
 
 設計の要点は「ESP32 を最小にし、判断はすべてクラウドに置く」（ADR-001, 008）。
-機器プロトコルは片方向で、Durable Object → ESP32 に 36 文字（エアコン）か 8 文字（照明）の大文字 HEX を 1 フレーム送るだけ（ADR-010, 022）。ESP32 は返答せず、不正入力は黙って捨てる。
+機器プロトコルは、Durable Object → ESP32 に `<id>:<HEX>`（HEX は 36 文字のエアコンか 8 文字の照明）を 1 フレーム送り、ESP32 が赤外線を送ったあと `ok <id>` を返すだけ（ADR-010, 022, 025）。応答がなければ失敗として返し、再送はしない（ADR-005）。
 
 ## 技術スタック
 
@@ -43,9 +45,9 @@ iPhone → Cloudflare Worker / Durable Object → WebSocket (TLS) → ESP32 → 
 | クラウド | Cloudflare Workers, Durable Objects (SQLite, WebSocket Hibernation, Alarm), TypeScript, wrangler, vitest + `@cloudflare/vitest-pool-workers` |
 | ファーム | arduino-esp32 3.3.11, IRremoteESP8266, arduinoWebSockets, Mozilla CA bundle (`gen_crt_bundle.py`) |
 | ハード | ESP32-WROOM-32, S8050 + 100Ω ×3 で IR LED 駆動（約 36 mA/個）, 回路図は CircuiTikZ |
-| ドキュメント | 設計書, ADR ×23, レビュー記録, 試験記録, 振り返り |
+| ドキュメント | 設計書, ADR ×27, レビュー記録, 試験記録, 振り返り |
 
-テスト: Cloudflare 60 件（純粋関数 + workerd 上の統合）, iOS 34 件, ファームは host 側で `ir_frame.h` の単体テスト。
+テスト: Cloudflare 73 件（純粋関数 + workerd 上の統合）, iOS 34 件, ファームは host 側で `ir_frame.h` の単体テスト。
 
 ## リポジトリ構成
 

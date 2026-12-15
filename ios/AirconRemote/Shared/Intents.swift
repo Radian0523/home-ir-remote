@@ -4,7 +4,7 @@ import Foundation
 // App Intents（ADR-023）。ショートカット、Siri、Spotlight、アクションボタン、オートメーション、
 // ウィジェット、コントロールセンターから同じ操作を呼べるようにする、iOS 側の「API」。
 // アプリ本体とウィジェット拡張の両方にコンパイルする（ウィジェット・コントロールからは拡張側で実行される）。
-// 202 は「送信要求を受け付けた」だけであり、機器が動いたとは言わない（ADR-012）。
+// 202 は「ESP32 が赤外線を出した」までであり、機器が動いたとは言わない（ADR-012、ADR-025）。
 
 struct RemoteIntentError: Error, CustomLocalizedStringResourceConvertible {
     let message: String
@@ -76,7 +76,7 @@ struct LightIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let outcome = await RemoteActions.sendLight(button)
         guard outcome.isSuccess else { throw RemoteIntentError(message: outcome.message) }
-        return .result(dialog: IntentDialog(stringLiteral: "照明「\(button.label)」の送信要求を受け付けました"))
+        return .result(dialog: IntentDialog(stringLiteral: "照明「\(button.label)」を送信しました"))
     }
 }
 
@@ -112,7 +112,7 @@ struct AirconOnIntent: AppIntent {
         let setting = try overridingLastSetting(power: true, mode: mode, temp: temp, fan: fan, vane: vane)
         let outcome = await RemoteActions.sendAircon(setting)
         guard outcome.isSuccess else { throw RemoteIntentError(message: outcome.message) }
-        return .result(dialog: IntentDialog(stringLiteral: "エアコン（\(Setting.summary(setting))）の送信要求を受け付けました"))
+        return .result(dialog: IntentDialog(stringLiteral: "エアコン（\(Setting.summary(setting))）を送信しました"))
     }
 }
 
@@ -126,7 +126,7 @@ struct AirconOffIntent: AppIntent {
         let setting = try overridingLastSetting(power: false)
         let outcome = await RemoteActions.sendAircon(setting)
         guard outcome.isSuccess else { throw RemoteIntentError(message: outcome.message) }
-        return .result(dialog: "エアコン停止の送信要求を受け付けました")
+        return .result(dialog: "エアコン停止を送信しました")
     }
 }
 

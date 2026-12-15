@@ -62,7 +62,7 @@ final class IntentLogicTests: XCTestCase {
     }
 
     func testLastResultRoundTrip() throws {
-        let r = LastResult(action: "照明 全灯", success: true, message: "送信要求を受け付けました", at: Date(timeIntervalSince1970: 1_800_000_000))
+        let r = LastResult(action: "照明 全灯", success: true, message: "赤外線を送信しました", at: Date(timeIntervalSince1970: 1_800_000_000))
         let decoded = try JSONDecoder().decode(LastResult.self, from: JSONEncoder().encode(r))
         XCTAssertEqual(decoded, r)
     }

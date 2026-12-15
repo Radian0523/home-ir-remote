@@ -1,0 +1,26 @@
+# テスト用の構成。wrangler.toml との違いは [assets] の directory だけ（偽ファームを使う）。
+# wrangler.toml を変えたら、こちらも同じに変えること
+# エアコン遠隔操作 — Worker + Durable Object "home"（design.md §5、ADR-007）
+name = "aircon"
+main = "src/index.ts"
+compatibility_date = "2026-08-01"
+
+# secret は wrangler secret put DEVICE_TOKEN / APP_TOKEN で登録する。ここには書かない
+
+[[durable_objects.bindings]]
+name = "HOME"
+class_name = "Home"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Home"]
+
+[observability]
+enabled = true
+
+# ESP32 のファームと manifest（ADR-027）。firmware/release.sh が置く。
+# run_worker_first = true なので直接は公開されず、Worker が DEVICE_TOKEN を確かめてから返す
+[assets]
+directory = "./test/fixtures/firmware-assets"
+binding = "ASSETS"
+run_worker_first = true
